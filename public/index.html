@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Maker</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<meta name="theme-color" content="#1d2b53">
+<style>
+:root{color-scheme:light;--bg:#eef1f8;--paper:#fff;--ink:#17203a;--soft:#56607a;--line:#c3cbe0;--go:#ffb224;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#131a30;--paper:#1c2542;--ink:#eef1fb;--soft:#a7b0cc;--line:#39456b;--bad:#ff9a92}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:24px 16px 48px}
+h1{font:600 2rem/1.2 Georgia,serif;margin:0 0 4px}
+p{margin:0;color:var(--soft)}
+label{display:block;margin:20px 0 6px;font-weight:600}
+textarea{width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);font:inherit}
+textarea{min-height:280px;resize:vertical}
+button,.save{display:block;width:100%;margin-top:16px;padding:16px;border:0;border-radius:999px;background:var(--go);color:#17203a;font:700 1.1rem system-ui,sans-serif;text-align:center;text-decoration:none;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+#status{margin-top:12px;min-height:1.5em}
+#status.bad{color:var(--bad)}
+audio{width:100%;margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Voice Maker</h1>
+  <p>One line per row, written as: emotion | words to speak</p>
+  <label for="script">Your script</label>
+  <textarea id="script" placeholder="quiet, worried | He checked his wallet again.&#10;soft, hopeful | Then his friend sat down beside him."></textarea>
+  <button id="go">Generate and download</button>
+  <p id="status" role="status"></p>
+  <div id="result" hidden>
+    <audio id="player" controls></audio>
+    <a class="save" id="save" download="full.wav">Download again</a>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k) || ""; localStorage.setItem(k, v); } catch { return ""; } };
+$("script").value = store("script");
+$("script").oninput = () => store("script", $("script").value);
+
+function readLines(raw) {
+  return raw.replace(/^\uFEFF/, "").split(/\r?\n/).filter(l => l.trim()).map(l => {
+    const i = l.indexOf("|");
+    return i < 0 ? { emotion: "calm", text: l.trim() }
+                 : { emotion: l.slice(0, i).trim(), text: l.slice(i + 1).trim() };
+  }).filter(r => r.text);
+}
+
+const tag = (b, at) => String.fromCharCode(...b.subarray(at, at + 4));
+
+// Same as voice.py: keep a single WAV as it is, otherwise join the raw audio (24 kHz, mono, 16-bit).
+function toWav(chunks) {
+  if (chunks.length === 1 && tag(chunks[0], 0) === "RIFF") return new Blob(chunks, { type: "audio/wav" });
+  const pcm = chunks.map(c => {
+    if (tag(c, 0) !== "RIFF") return c;
+    let at = 12;
+    while (at + 8 <= c.length && tag(c, at) !== "data") at++;
+    return c.subarray(at + 8);
+  });
+  const size = pcm.reduce((n, c) => n + c.length, 0);
+  const h = new DataView(new ArrayBuffer(44));
+  const txt = (at, s) => [...s].forEach((ch, i) => h.setUint8(at + i, ch.charCodeAt(0)));
+  txt(0, "RIFF"); h.setUint32(4, 36 + size, true); txt(8, "WAVEfmt ");
+  h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, 24000, true); h.setUint32(28, 48000, true);
+  h.setUint16(32, 2, true); h.setUint16(34, 16, true); txt(36, "data"); h.setUint32(40, size, true);
+  return new Blob([h.buffer, ...pcm], { type: "audio/wav" });
+}
+
+function say(msg, bad) { $("status").textContent = msg; $("status").className = bad ? "bad" : ""; }
+
+let url;
+$("go").onclick = async () => {
+  const rows = readLines($("script").value);
+  if (!rows.length) return say("Paste your script first.", true);
+  $("go").disabled = true;
+  $("result").hidden = true;
+  say(`Making the voice for ${rows.length} lines. Keep this page open.`);
+  try {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rows }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(res.status === 429
+      ? "Google's limit is reached. Wait, then try again."
+      : data.error || `Request failed (${res.status}). Try again.`);
+    const chunks = (data.candidates?.[0]?.content?.parts || [])
+      .filter(p => p.inlineData)
+      .map(p => Uint8Array.from(atob(p.inlineData.data), c => c.charCodeAt(0)));
+    if (!chunks.length) throw new Error("Google sent no audio. Check the script and try again.");
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(toWav(chunks));
+    $("player").src = $("save").href = url;
+    $("result").hidden = false;
+    $("save").click();
+    say(res.headers.get("X-One-Style") === "1"
+      ? "Voice ready. Google did not accept separate emotions, so one style was used."
+      : "Voice ready.");
+  } catch (e) {
+    say(e.message, true);
+  } finally {
+    $("go").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
